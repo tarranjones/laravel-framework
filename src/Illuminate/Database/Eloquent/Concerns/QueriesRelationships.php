@@ -9,6 +9,7 @@ use Illuminate\Database\Eloquent\Collection as EloquentCollection;
 use Illuminate\Database\Eloquent\RelationNotFoundException;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
+use Illuminate\Database\Eloquent\Relations\HasOneOrMany;
 use Illuminate\Database\Eloquent\Relations\MorphTo;
 use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Database\Query\Builder as QueryBuilder;
@@ -847,6 +848,13 @@ trait QueriesRelationships
      * @param  string|null  $function
      * @return $this
      */
+    /**
+     * Counters used to generate unique JOIN aliases for HasOneOrMany derived table aggregates.
+     *
+     * @var array<string, int>
+     */
+    protected $hasOneOrManyAggregateAliasCounters = [];
+
     public function withAggregate($relations, $column, $function = null)
     {
         if (empty($relations)) {
@@ -872,6 +880,25 @@ trait QueriesRelationships
             }
 
             $relation = $this->getRelationWithoutConstraints($name);
+
+            $alias ??= Str::snake(
+                preg_replace(
+                    '/[^[:alnum:][:space:]_]/u',
+                    '',
+                    sprintf('%s %s %s', $name, $function, strtolower($this->getQuery()->getGrammar()->getValue($column)))
+                )
+            );
+
+            // For HasOneOrMany relations (HasOne, HasMany, MorphOne, MorphMany) we use a derived
+            // table LEFT JOIN instead of a correlated subquery. This executes a single GROUP BY
+            // subquery joined once to the parent, giving O(1) database work regardless of how
+            // many parent rows the result set contains — far more efficient than the O(N)
+            // correlated approach for larger result sets.
+            if ($relation instanceof HasOneOrMany) {
+                $this->withHasOneOrManyAggregate($relation, $name, $alias, $constraints, $column, $function);
+
+                continue;
+            }
 
             if ($function) {
                 if ($this->getQuery()->getGrammar()->isExpression($column)) {
@@ -911,17 +938,6 @@ trait QueriesRelationships
                 $query->bindings['select'] = [];
             }
 
-            // Finally, we will make the proper column alias to the query and run this sub-select on
-            // the query builder. Then, we will return the builder instance back to the developer
-            // for further constraint chaining that needs to take place on the query as needed.
-            $alias ??= Str::snake(
-                preg_replace(
-                    '/[^[:alnum:][:space:]_]/u',
-                    '',
-                    sprintf('%s %s %s', $name, $function, strtolower($this->getQuery()->getGrammar()->getValue($column)))
-                )
-            );
-
             if ($function === 'exists') {
                 $this->selectRaw(
                     sprintf('exists(%s) as %s', $query->toSql(), $this->getQuery()->grammar->wrap($alias)),
@@ -936,6 +952,105 @@ trait QueriesRelationships
         }
 
         return $this;
+    }
+
+    /**
+     * Add a derived table LEFT JOIN aggregate for a HasOneOrMany relation.
+     *
+     * Builds a single GROUP BY subquery (`SELECT fk, AGG(col) AS alias FROM related GROUP BY fk`)
+     * and left-joins it onto the parent query. This executes once for the whole result set rather
+     * than once per parent row, providing a significant performance improvement over correlated
+     * subqueries for large result sets.
+     *
+     * Multiple aggregates on the same relation will each get their own JOIN. While a single JOIN
+     * could batch them, one JOIN per aggregate keeps this method stateless and composable, and the
+     * query planner can still optimise each derived table efficiently.
+     *
+     * @param  \Illuminate\Database\Eloquent\Relations\HasOneOrMany<*, *, *>  $relation
+     * @param  \Illuminate\Database\Query\Expression|string  $column
+     */
+    private function withHasOneOrManyAggregate(
+        HasOneOrMany $relation,
+        string $name,
+        string $alias,
+        callable $constraints,
+        $column,
+        ?string $function,
+    ): void {
+        $grammar = $this->getQuery()->getGrammar();
+        $fk = $relation->getForeignKeyName();
+        $localKey = $this->getModel()->getQualifiedKeyName();
+
+        // Generate a unique JOIN alias, incrementing a per-relation counter to support
+        // multiple aggregates on the same relation without alias collisions.
+        $count = ($this->hasOneOrManyAggregateAliasCounters[$name]
+            = ($this->hasOneOrManyAggregateAliasCounters[$name] ?? 0) + 1);
+
+        $joinAlias = 'lza_'.Str::snake($name).($count > 1 ? '_'.$count : '');
+
+        // Clone the relation's query as the subquery base. Using the relation's own query (rather
+        // than a fresh newQuery()) preserves scope state such as withoutGlobalScopes() that may
+        // have been set on the relation definition.
+        $subQuery = clone $relation->getQuery();
+
+        // Clear orderings and any pre-existing columns — we set our own SELECT below.
+        $subQuery->getQuery()->columns = null;
+        $subQuery->getQuery()->orders = null;
+        $subQuery->getQuery()->groups = null;
+        $subQuery->getQuery()->setBindings([], 'order');
+
+        // Apply user-supplied constraints (e.g. from withCount(['orders' => fn($q) => ...]))
+        $subQuery->callScope($constraints);
+
+        if ($function === 'exists') {
+            // Produce 1 for every FK group that has at least one row. Rows with no related
+            // records produce NULL via the LEFT JOIN, which we COALESCE to 0 (false) below.
+            $subQuery
+                ->selectRaw(sprintf('%s, 1 AS %s', $grammar->wrap($fk), $grammar->wrap($alias)))
+                ->groupBy($fk);
+
+            $this->leftJoinSub($subQuery, $joinAlias, "{$joinAlias}.{$fk}", '=', $localKey)
+                ->selectRaw(sprintf(
+                    'COALESCE(%s.%s, 0) AS %s',
+                    $joinAlias,
+                    $grammar->wrap($alias),
+                    $grammar->wrap($alias),
+                ))
+                ->withCasts([$alias => 'bool']);
+
+            return;
+        }
+
+        $wrappedCol = $grammar->isExpression($column)
+            ? $grammar->getValue($column)
+            : ($column === '*' ? '*' : $grammar->wrap((string) $column));
+
+        $fn = strtoupper((string) $function);
+
+        $subQuery
+            ->selectRaw(sprintf(
+                '%s, %s(%s) AS %s',
+                $grammar->wrap($fk),
+                $fn,
+                $wrappedCol,
+                $grammar->wrap($alias),
+            ))
+            ->groupBy($fk);
+
+        $this->leftJoinSub($subQuery, $joinAlias, "{$joinAlias}.{$fk}", '=', $localKey);
+
+        // COUNT always returns 0 from correlated subqueries when no rows match; replicate that
+        // behaviour here by coalescing the NULL produced by the LEFT JOIN for unmatched parents.
+        if ($function === 'count') {
+            $this->selectRaw(sprintf(
+                'COALESCE(%s.%s, 0) AS %s',
+                $joinAlias,
+                $grammar->wrap($alias),
+                $grammar->wrap($alias),
+            ));
+        } else {
+            $this->addSelect("{$joinAlias}.{$alias}");
+        }
     }
 
     /**
